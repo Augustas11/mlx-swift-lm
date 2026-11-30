@@ -1045,10 +1045,15 @@ public enum Inkling2FastPath {
         /// ordering in the band mask, and takes the query-dependent sink as the attention
         /// kernel's sink logit instead of a concatenated zero key and value.
         case sinkRing = "sinkring"
+        /// A speculative verify's expert products sorted by expert, each expert's weight tile
+        /// read and decoded once for up to four of its routes (``GroupedExpertMatvec``, mlx-vlm
+        /// pull request 2798) instead of once per route; every route keeps its one-route
+        /// `gather_qmm` reduction.
+        case groupedExperts = "grouped"
 
         public var isExact: Bool {
             switch self {
-            case .convState, .blockStack, .fusedTails, .convAdd, .router:
+            case .convState, .blockStack, .fusedTails, .convAdd, .router, .groupedExperts:
                 return true
             // One wide quantized product tiles its reduction differently from the per-part
             // products (max |d| 1.53 on the real-weights check), so it is gated on token parity.
@@ -1655,6 +1660,28 @@ final class Inkling2ExpertProjection: Module {
             groupSize: format.groupSize, bits: format.bits, mode: format.mode,
             sortedIndices: sortedIndices)
     }
+
+    /// Whether ``grouped(_:experts:source:destination:)`` covers this projection for inputs of
+    /// `dtype`.
+    func supportsGrouped(_ dtype: DType) -> Bool {
+        GroupedExpertMatvec.valuesPerLane(
+            mode: format.mode, bits: format.bits, groupSize: format.groupSize,
+            inputDims: inputDims, outputDims: outputDims) != nil
+            && (format.mode != .affine || (scales.dtype == dtype && biases?.dtype == dtype))
+    }
+
+    /// The sorted routes of a verify, `x [vectors, inputDims]` to `[routes, outputDims]`, through
+    /// the grouped kernel: each route equals ``callAsFunction(_:_:sortedIndices:)`` for it alone
+    /// (NVFP4's tensor scale multiplies the float32 product before the one rounding). Nil when
+    /// the kernel does not cover the inputs.
+    func grouped(_ x: MLXArray, experts: MLXArray, source: MLXArray, destination: MLXArray)
+        -> MLXArray?
+    {
+        GroupedExpertMatvec.project(
+            x, weight: weight, scales: scales, biases: biases, productScale: tensorScale,
+            mode: format.mode, bits: format.bits, groupSize: format.groupSize, experts: experts,
+            source: source, destination: destination)
+    }
 }
 
 /// `w13` holds gate and up interleaved by output row (gate on even rows); `w2` is down.
@@ -1685,7 +1712,10 @@ final class Inkling2Experts: Module {
     /// The reference `SwitchGLU` with `SoftcappedSwiGLU`: `[B, L, H]` and `[B, L, k]` routes to
     /// `[B, L, k, H]`. Gate and up come from one product over the interleaved `w13` rows; each
     /// output is the same dot product the reference's separate gate and up products take.
-    func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
+    /// - Parameter verify: a speculative verify (``Inkling2VerifyRows``): its routes take the
+    /// grouped expert kernel where it covers them (``grouped(_:_:)``).
+    func callAsFunction(_ x: MLXArray, _ indices: MLXArray, verify: Bool = false) -> MLXArray {
+        if verify, let out = grouped(x, indices) { return out }
         var h = x.expandedDimensions(axes: [-2, -3])
         let sorts = indices.size >= 64
         var routes = indices
@@ -1714,6 +1744,38 @@ final class Inkling2Experts: Module {
             out = scatterUnsort(x: out, invOrder: inverseOrder, shape: indices.shape)
         }
         return out.squeezed(axis: -2)
+    }
+
+    /// A verify's `[1, L, H]` rows (2 to 8) and `[1, L, k]` routes through the grouped expert
+    /// kernel (mlx-vlm `grouped_expert_projections`): the routes sorted by expert, gate/up read
+    /// each routed token, down writes each route back to its router position. Every route's
+    /// products equal the one-route `gather_qmm` products of ``callAsFunction(_:_:verify:)``, and
+    /// the activation is the same compiled function, so the result is bit-identical. Nil (the
+    /// caller's path) off the fast path, off the GPU, or for storage the kernel does not cover.
+    func grouped(_ x: MLXArray, _ indices: MLXArray) -> MLXArray? {
+        guard Inkling2FastPath.uses(.groupedExperts), Inkling2FastPath.onGPU, x.ndim == 3,
+            x.dim(0) == 1, (2 ... Inkling2VerifyRows.maximum).contains(x.dim(1)),
+            indices.ndim == 3, Array(indices.shape.prefix(2)) == Array(x.shape.prefix(2)),
+            indices.size <= GroupedExpertMatvec.maximumRoutes,
+            gateUp.supportsGrouped(x.dtype), down.supportsGrouped(x.dtype)
+        else { return nil }
+        let top = indices.dim(-1)
+        let routes = indices.flattened().asType(.int32)
+        let order = argSort(routes).asType(.int32)
+        let experts = routes[order]
+        let identity = MLXArray(0 ..< routes.size).asType(.int32)
+        guard
+            let fused = gateUp.grouped(
+                x.reshaped(x.dim(1), x.dim(2)), experts: experts, source: order.floorDivide(top),
+                destination: identity)
+        else { return nil }
+        let pairs = fused.reshaped(routes.size, intermediateSize, 2)
+        let activated = compiledActivation(pairs[.ellipsis, 0], pairs[.ellipsis, 1])
+        guard
+            let out = down.grouped(
+                activated, experts: experts, source: identity, destination: order)
+        else { return nil }
+        return out.reshaped(indices.shape + [out.dim(-1)])
     }
 }
 
@@ -1837,7 +1899,7 @@ final class Inkling2SparseMoE: Module {
             .router, outputs: { (r: (indices: MLXArray, weights: MLXArray)) in [r.indices, r.weights] }
         ) { route(x, verify: verify) }
         return Inkling2PhaseProfiler.measure(.experts) {
-            let out = experts(x, indices)
+            let out = experts(x, indices, verify: verify)
             if Inkling2FastPath.enabled { return inkling2CompiledCombineRoutes(out, weights) }
             // `_combine_routes`.
             return (out.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2)

@@ -16,6 +16,11 @@ import XCTest
 /// - `INKLING2_DSPARK_PROMPT_COUNT` (4), `INKLING2_DSPARK_TOKENS` (512), `INKLING2_DSPARK_BLOCK`
 ///   (8), `INKLING2_DSPARK_PREFILL_STEP` (512, macprovider's default), `INKLING2_DSPARK_REPORT`
 ///   (JSON path).
+/// - `INKLING2_DSPARK_PROFILE=1`: after the timed rows, one more DSpark decode of the first prompt
+///   under ``Inkling2PhaseProfiler`` (an `eval` barrier after every phase, so read the shares):
+///   one `DSPARK_PHASE` line per target phase with its share of the profiled decode, and a
+///   `DSPARK_PROFILE` line with the expert products' share. The draft model is not profiled; its
+///   time is in `unattributed`.
 ///
 /// Prints one `DSPARK_ROW` per prompt and a `DSPARK_SUMMARY`. Fails on any token mismatch.
 final class Inkling2DSparkBenchTests: XCTestCase {
@@ -151,6 +156,40 @@ final class Inkling2DSparkBenchTests: XCTestCase {
                         p.prefill, d.prefill, d.passthrough ?? "-"))
                 XCTAssertNil(mismatch, "prompt \(index): DSpark tokens differ from ordinary decode")
                 XCTAssertNil(d.passthrough, "prompt \(index): the iterator fell back to passthrough")
+            }
+
+            if environment["INKLING2_DSPARK_PROFILE"] == "1" {
+                let input = LMInput(tokens: MLXArray(prompts[0].map(Int32.init)))
+                var iterator = try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: model, drafter: drafter, parameters: parameters,
+                    blockSize: blockSize)
+                let profiler = Inkling2PhaseProfiler()
+                Inkling2PhaseProfiler.active = profiler
+                let start = Date.timeIntervalSinceReferenceDate
+                var produced = 0
+                while iterator.next() != nil { produced += 1 }
+                Stream().synchronize()
+                let wall = Date.timeIntervalSinceReferenceDate - start
+                Inkling2PhaseProfiler.active = nil
+                Memory.clearCache()
+                for phase in Inkling2PhaseProfiler.Phase.allCases {
+                    let seconds = profiler.seconds[phase] ?? 0
+                    print(
+                        String(
+                            format: "DSPARK_PHASE phase=%@ ms_per_token=%.3f calls_per_token=%.2f share=%.4f",
+                            phase.rawValue, seconds * 1000 / Double(max(produced, 1)),
+                            Double(profiler.calls[phase] ?? 0) / Double(max(produced, 1)),
+                            seconds / wall))
+                }
+                let attributed = profiler.seconds.values.reduce(0, +)
+                print(
+                    String(
+                        format:
+                            "DSPARK_PROFILE tokens=%d profiled_ms_per_token=%.3f experts_share=%.4f router_share=%.4f unattributed_share=%.4f accepted=%d proposed=%d",
+                        produced, wall * 1000 / Double(max(produced, 1)),
+                        (profiler.seconds[.experts] ?? 0) / wall,
+                        (profiler.seconds[.router] ?? 0) / wall, (wall - attributed) / wall,
+                        iterator.acceptedCount, iterator.proposedCount))
             }
 
             func median(_ values: [Double]) -> Double { values.sorted()[values.count / 2] }
