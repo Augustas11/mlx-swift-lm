@@ -848,7 +848,7 @@ private final class Inkling2ProjectionSpans {
     /// - Parameter oneToken: one-token decode rows (one row or a continuous batch, #2505).
     init(rows: Int, oneToken: Bool = false, verify: Bool = false) {
         enabled = (rows == 1 || oneToken || verify) && Inkling2FastPath.uses(.oneProjection)
-        perRow = verify
+        perRow = verify || (oneToken && rows > Inkling2VerifyRows.maximum)
     }
 
     /// Computes rows `rows` of `linear` on `x` once, for the parts inside them.
@@ -1687,7 +1687,10 @@ final class Inkling2Experts: Module {
     /// output is the same dot product the reference's separate gate and up products take.
     func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
         var h = x.expandedDimensions(axes: [-2, -3])
-        let sorts = indices.size >= 64
+        // One-token batched decode stays on unsorted gatherQuantizedMM so every row keeps its
+        // one-row reduction order at batch 16+ (where `rows * topK >= 64` otherwise flips to the
+        // sorted grouped GEMM tile path and diverges from serial decode, #2533).
+        let sorts = x.dim(1) > 1 && indices.size >= 64
         var routes = indices
         var inverseOrder: MLXArray?
         if sorts {
@@ -1777,10 +1780,23 @@ final class Inkling2SparseMoE: Module {
             )
         }
         if !verify, x.ndim == 3, x.dim(0) > 1, x.dim(1) == 1 {
-            // A continuous batch of one-token rows (#2505): each row routes as it does alone. The
-            // float32 score product of several rows runs a matrix-matrix kernel whose reduction
-            // order differs from one row's matrix-vector kernel, and a low-bit score change can
-            // swap a chosen expert, so batched rows would leave their serial tokens.
+            // A continuous batch of one-token rows (#2505, #2533): each row routes as it does
+            // alone. On the GPU fast path, `batchedScores` + `fusedRouterTopK` computes every row's
+            // exact one-row matrix-vector scores and top-k in one dispatch instead of `B` serial
+            // calls.
+            if Inkling2FastPath.uses(.router), Inkling2FastPath.onGPU {
+                let (scores, selection) = batchedScores(x)
+                if supportsFusedRouterTopK(selection[0], k: topK) {
+                    let top = fusedRouterTopK(
+                        selection: selection, values: scores, k: topK, normalize: false,
+                        order: .descending)
+                    let weights = concatenated(
+                        (0 ..< rows).map { compiledRouteWeights(top.scores[$0 ..< ($0 + 1)]) },
+                        axis: 0)
+                    let shape = Array(x.shape.dropLast()) + [topK]
+                    return (top.indices.reshaped(shape), weights.reshaped(shape))
+                }
+            }
             let rows = (0 ..< x.dim(0)).map { route(x[$0 ..< ($0 + 1)]) }
             return (
                 concatenated(rows.map(\.indices), axis: 0), concatenated(rows.map(\.weights), axis: 0)
@@ -2259,6 +2275,11 @@ final class Inkling2Attention: Module {
             out = inkling2CompiledOutputGate(out, gate)
         } else {
             out = (out.asType(.float32) * sigmoid(gate.asType(.float32))).asType(dtype)
+        }
+        if length == 1, batch > Inkling2VerifyRows.maximum, outputProj is QuantizedLinear,
+            Inkling2FastPath.uses(.oneProjection)
+        {
+            return outputProj(inkling2RowBatch(out)).reshaped(batch, 1, -1)
         }
         return outputProj(out)
     }
