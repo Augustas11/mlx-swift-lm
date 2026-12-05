@@ -46,7 +46,7 @@ jobs:
       # reproduce ordinary decode exactly.
       - name: CPU speculative-round tests
         run: |
-          swift test --skip-build --filter "Inkling2SpeculativeRoundTests|ConvolutionTailRound|KVCacheRoundTests" 2>&1 | tee test.log
+          swift test --skip-build --filter "Inkling2SpeculativeRoundTests|ConvolutionTailRound|KVCacheRoundTests|Qwen4MoETests" 2>&1 | tee test.log
           exit ${PIPESTATUS[0]}
       # The runner's paravirtual GPU: every verify row must equal its one-row decode step bit
       # for bit, in the toy-width model and at Inkling 2 Mini's real widths. The second run
