@@ -1234,6 +1234,15 @@ enum Qwen4ExpWeights {
             if fold, foldOneSuffixes.contains(where: { key.hasSuffix($0) }) {
                 v = 1 + v
             }
+            // mlx-lm merges the block inject into the mix down, as its last rows.
+            if let range = key.range(of: "_hyper_connection.input_mix_weight_down."),
+                v.ndim == 2, v.dim(0) == config.hcLowrank + config.hcCount
+            {
+                let inject = key.replacingCharacters(
+                    in: range, with: "_hyper_connection.block_inject_weight.")
+                out[inject] = v[config.hcLowrank...]
+                v = v[..<config.hcLowrank]
+            }
             out[key] = v
         }
 
@@ -1489,7 +1498,8 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
                 ($0 + 1) % k == 0 ? "full_attention" : "linear_attention"
             }
         } else {
-            layerTypes = decodedTypes
+            // transformers saves the QSA layers as "indexed_attention".
+            layerTypes = decodedTypes.map { $0 == "indexed_attention" ? "full_attention" : $0 }
         }
     }
 
