@@ -4,13 +4,15 @@
 //
 //  Qwen3.8-Flash-Next (`qwen4_exp`): qwen3_next-style gated delta / gated
 //  attention layers with QSA sparse attention, hyper-connections, and an
-//  n-gram embedding (PLE). Text only.
+//  n-gram embedding (PLE). Text only. Qwen4-35B-A3B (`qwen4_moe`) is the same
+//  architecture with other sizes.
 //
 //  Port of mlx-lm `mlx_lm/models/qwen4_exp.py` (ml-explore/mlx-lm c4c9c762).
 //  The n-gram table is kept in the checkpoint's row shards and gathered per
 //  shard, as mlx-vlm's `ShardedEmbedding` does, instead of the reference's
 //  per-head tables: the looked-up rows are the same, and loading copies
-//  nothing.
+//  nothing. Checkpoints converted by mlx-lm hold the per-head tables; see
+//  Qwen4ExpNGramTables.swift.
 //
 //  Not in this port: the MTP head (its tensors are dropped on load), the
 //  vision tower (dropped), FP8 checkpoints. Batched decode (continuous
@@ -615,7 +617,7 @@ final class Qwen4ExpGatedResidual: Module {
 // MARK: - N-gram embedding (PLE)
 
 /// The n-gram table in equal row shards (`shards.{i}`), gathered per shard.
-final class Qwen4ExpShardedEmbedding: Module {
+final class Qwen4ExpShardedEmbedding: Module, UnaryLayer {
     let totalRows: Int
     let dimensions: Int
     let baseRows: Int
@@ -691,7 +693,8 @@ final class Qwen4ExpNGramEmbedding: Module {
     let headOffsets: [Int]
     let multipliers: [Int]
 
-    @ModuleInfo(key: "ngram_embedding") var table: Qwen4ExpShardedEmbedding
+    /// The checkpoint's row shards, until `prepareWeightFiles` finds another layout.
+    @ModuleInfo(key: "ngram_embedding") var table: UnaryLayer
 
     init(_ args: Qwen4ExpConfiguration, pleLayerIndex: Int) {
         ngramSize = args.ngramSize
@@ -1155,7 +1158,16 @@ enum Qwen4ExpWeights {
         } else if key.hasPrefix("language_model.") {
             key = String(key.dropFirst("language_model.".count))
         }
-        return renameShards(key)
+        return renameHeads(renameShards(key))
+    }
+
+    /// mlx-lm's `.ngram_embedding.{h}.` (one table per hash head) to
+    /// `.ngram_embedding.heads.{h}.`.
+    static func renameHeads(_ key: String) -> String {
+        guard let range = key.range(of: ".ngram_embedding."),
+            key[range.upperBound...].first?.isNumber == true
+        else { return key }
+        return key.replacingCharacters(in: range, with: ".ngram_embedding.heads.")
     }
 
     /// `.ngram_embedding.shard_{i}.` (HF) to `.ngram_embedding.shards.{i}.`.

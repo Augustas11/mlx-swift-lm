@@ -18,16 +18,21 @@ import MLXNN
 // loader's own reads.
 
 /// One tensor's byte range in a safetensors file, from the file's own header.
-struct SafetensorSpan {
-    let name: String
-    let byteCount: Int64
+package struct SafetensorSpan {
+    package let name: String
+    package let byteCount: Int64
+    /// Where the tensor starts, from the start of the file.
+    package let fileOffset: Int64
+    /// The header's dtype name, such as `BF16`.
+    package let dtype: String
+    package let shape: [Int]
 }
 
 /// The tensors of the safetensors file at `url`, ordered by their position in the file.
 ///
 /// Reads the 8-byte header length and the JSON header only. Throws when the file is not a
 /// well-formed safetensors file; callers fall back to loading the file whole.
-func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
+package func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
     struct Malformed: Error {}
 
     let handle = try FileHandle(forReadingFrom: url)
@@ -47,7 +52,8 @@ func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
         throw Malformed()
     }
 
-    var spans = [(name: String, begin: Int64, byteCount: Int64)]()
+    let dataStart = 8 + Int64(headerLength)
+    var spans = [SafetensorSpan]()
     for (name, value) in header {
         guard name != "__metadata__" else { continue }
         guard let entry = value as? [String: Any],
@@ -58,10 +64,13 @@ func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
         else {
             throw Malformed()
         }
-        spans.append((name, begin, end - begin))
+        spans.append(
+            SafetensorSpan(
+                name: name, byteCount: end - begin, fileOffset: dataStart + begin,
+                dtype: entry["dtype"] as? String ?? "", shape: entry["shape"] as? [Int] ?? []))
     }
-    spans.sort { $0.begin < $1.begin }
-    return spans.map { SafetensorSpan(name: $0.name, byteCount: $0.byteCount) }
+    spans.sort { $0.fileOffset < $1.fileOffset }
+    return spans
 }
 
 /// Contiguous index ranges of `byteCounts` whose byte totals are balanced around
@@ -397,6 +406,13 @@ private func topLevelSafetensorURLs(in modelDirectory: URL) -> [URL] {
         .sorted { $0.lastPathComponent < $1.lastPathComponent }
 }
 
+/// A model that fits its modules to what its weight files hold.
+package protocol WeightFilesPreparing: BaseLanguageModel {
+    /// Called with the selected files before any tensor is read. Returns serialized namespaces
+    /// the loader must not read, in addition to ``BaseLanguageModel/excludedCheckpointNamespaces``.
+    func prepareWeightFiles(_ urls: [URL]) throws -> [String]
+}
+
 /// Load model weights.
 ///
 /// This is typically called via ``GenericModelFactory/load(from:using:configuration:useLatest:progress:)``.
@@ -443,6 +459,7 @@ public func loadWeights(
             of: model, urls: weightURLs, excluded: excludedComponents,
             loading: componentLoading, perLayerQuantization: perLayerQuantization)
         + model.excludedCheckpointNamespaces
+        + ((model as? any WeightFilesPreparing)?.prepareWeightFiles(weightURLs) ?? [])
     // The checkpoint goes out of scope before materialization, so tensors that preparation
     // replaces are freed by then.
     do {

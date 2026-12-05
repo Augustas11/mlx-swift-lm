@@ -183,8 +183,9 @@ final class Qwen4ExpTests: XCTestCase {
         let embedding = try XCTUnwrap(model.model.layers[1].ple?.pleEmbedding)
         XCTAssertNil(model.model.layers[0].ple)
         XCTAssertEqual(embedding.headVocabSizes, [101, 103, 107, 109])
-        XCTAssertEqual(embedding.table.shards.count, 4)
-        XCTAssertEqual(embedding.table.shardRows(0), 105)
+        let table = try XCTUnwrap(embedding.table as? Qwen4ExpShardedEmbedding)
+        XCTAssertEqual(table.shards.count, 4)
+        XCTAssertEqual(table.shardRows(0), 105)
 
         let ids = MLXArray([5, 63, 1, 7, 7, 12, 1, 1, 40] as [Int32]).reshaped(1, 9)
         let expected: [[Int64]] = [
