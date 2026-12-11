@@ -10,6 +10,21 @@ public protocol Qwen4ExpSparseCache: KVCache {
 
     /// Append indexer keys `[1, L, D]` and return every cached one `[1, T, D]`.
     func updateIndexer(keys: MLXArray) -> MLXArray
+
+    /// The pooled, normed and roped keys of the first complete indexer blocks
+    /// `[1, n, D]`, as the model last stored them, or `nil`. Each block is
+    /// pooled once; the cache drops them when its indexer keys change other
+    /// than by appending.
+    func indexerBlockKeys() -> MLXArray?
+
+    /// Store the block keys for the next forward.
+    func setIndexerBlockKeys(_ keys: MLXArray?)
+}
+
+extension Qwen4ExpSparseCache {
+    /// A cache that keeps no block keys: the model pools every block per forward.
+    public func indexerBlockKeys() -> MLXArray? { nil }
+    public func setIndexerBlockKeys(_ keys: MLXArray?) {}
 }
 
 /// A Qwen4-Exp full-attention layer cache for several sequences decoded in
@@ -73,6 +88,7 @@ public final class Qwen4ExpAttentionCacheBatch: BaseKVCache, Qwen4ExpBatchedSpar
 public final class Qwen4ExpAttentionCache: BaseKVCache, Qwen4ExpSparseCache {
     private var kv = KVCacheSimple()
     private var indexer = KVCacheSimple()
+    private var blockKeys: MLXArray?
 
     public override init() {
         super.init()
@@ -99,6 +115,10 @@ public final class Qwen4ExpAttentionCache: BaseKVCache, Qwen4ExpSparseCache {
         return all.squeezed(axis: 1)
     }
 
+    public func indexerBlockKeys() -> MLXArray? { blockKeys }
+
+    public func setIndexerBlockKeys(_ keys: MLXArray?) { blockKeys = keys }
+
     public override var state: [MLXArray] {
         get {
             let attention = kv.state
@@ -112,6 +132,7 @@ public final class Qwen4ExpAttentionCache: BaseKVCache, Qwen4ExpSparseCache {
                     "Qwen4ExpAttentionCache state must have 4 arrays (keys, values, indexer keys, indexer values)"
                 )
             }
+            blockKeys = nil
             kv.state = Array(newValue[0 ..< 2])
             indexer.state = Array(newValue[2 ..< 4])
             precondition(

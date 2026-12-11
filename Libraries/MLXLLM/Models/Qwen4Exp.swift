@@ -144,15 +144,18 @@ final class Qwen4ExpQSAIndexer: Module {
         super.init()
     }
 
-    /// The sparse attention mask `[B, 1, L, T]`, or `nil` when every visible
-    /// token fits in the budget (the causal mask is enough).
-    func callAsFunction(_ x: MLXArray, cache: (any Qwen4ExpSparseCache)?) -> MLXArray? {
+    /// The selected key positions of each query and their mask, or `nil` when
+    /// every visible token fits in the budget (the causal mask is enough).
+    func callAsFunction(_ x: MLXArray, cache: (any Qwen4ExpSparseCache)?) -> Qwen4ExpSelection? {
         select(qk: qwen4ExpRowwise(indexQKProj, x), cache: cache)
     }
 
-    /// The sparse mask from the projected `index_qk_proj` output of the new
-    /// tokens; with a cache, of one sequence.
-    func select(qk: MLXArray, cache: (any Qwen4ExpSparseCache)?) -> MLXArray? {
+    /// The selection from the projected `index_qk_proj` output of the new
+    /// tokens; with a cache, of one sequence. As mlx-lm's `QSAIndexer`: per
+    /// query the top `indexer_budget / indexer_compress_ratio` complete key
+    /// blocks by the sum over heads of relu(q.k), then the query's own partial
+    /// block.
+    func select(qk: MLXArray, cache: (any Qwen4ExpSparseCache)?) -> Qwen4ExpSelection? {
         let B = qk.dim(0)
         let S = qk.dim(1)
         let r = compressRatio
@@ -172,45 +175,100 @@ final class Qwen4ExpQSAIndexer: Module {
         }
 
         let nBlocks = kvLen / r
-        let blocks = rawK[0..., ..<(nBlocks * r), 0...]
-        var pooled = blocks.reshaped(B, nBlocks, r, headDim)
-        pooled = pooled.asType(.float32).mean(axis: 2).asType(rawK.dtype)
-        pooled = blockRope(kLayernorm(pooled), offset: 0)
+        let blockKeys = self.blockKeys(rawK, nBlocks: nBlocks, cache: cache)
 
         var qh = qLayernorm(q).transposed(0, 2, 1, 3)
-        qh = rope(qh, offset: offset)
-
-        // Per block: the sum over heads of relu(q.k).
-        var scores = einsum("bhsd,bnd->bsnh", qh.asType(.float32), pooled.asType(.float32))
-        scores = maximum(scores, 0).sum(axis: -1) / Float(headDim).squareRoot()
+        qh = rope(qh, offset: offset).asType(.float32)
 
         // Only blocks fully in the query's past.
-        let qPos = (MLXArray(Int32(offset)) + MLXArray(Int32(0) ..< Int32(S))).reshaped(1, S)
-        let nComplete = floorDivide(maximum(qPos + 1, 0), r)
-        var visible =
-            MLXArray(Int32(0) ..< Int32(nBlocks)) .< expandedDimensions(nComplete, axis: -1)
-        visible = broadcast(visible, to: [B, S, nBlocks])
-        scores = which(visible, scores, MLXArray(-Float.infinity))
+        let nComplete = broadcast(
+            floorDivide(MLXArray(Int32(offset + 1) ..< Int32(offset + 1 + S)), r), to: [B, S])
+        let allVisible = offset + 1 >= nBlocks * r
 
+        // Top k of the sum over heads of relu(q.k). Few queries (decode) score
+        // all key blocks at once; prefill scores them 4096 at a time, keeping
+        // only one block of scores alive.
         let k = min(blockTopk, nBlocks)
-        let top = stopGradient(argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k])
-        let picked = takeAlong(visible, top, axis: -1)
+        let step = S <= 16 ? nBlocks : max(Self.topkKeyBlock, k)
+        var best: MLXArray? = nil
+        var ids: MLXArray? = nil
+        for s0 in stride(from: 0, to: nBlocks, by: step) {
+            var kb = blockKeys[0..., s0 ..< min(s0 + step, nBlocks)]
+            if let best { kb = depends(input: kb, dependencies: [best]) }
+            var scores = matmul(qh, expandedDimensions(kb, axis: 1).asType(.float32).swappedAxes(-1, -2))
+            scores = maximum(scores, 0).sum(axis: 1) / Float(headDim).squareRoot()
+            let cols = MLXArray(Int32(s0) ..< Int32(s0 + kb.dim(1)))
+            if !allVisible {
+                scores = which(
+                    cols .< expandedDimensions(nComplete, axis: -1), scores,
+                    MLXArray(-Float.infinity))
+            }
+            var colIDs = broadcast(cols, to: scores.shape)
+            if let best, let ids {
+                scores = concatenated([best, scores], axis: -1)
+                colIDs = concatenated([ids, colIDs], axis: -1)
+            }
+            let top = stopGradient(argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k])
+            best = takeAlong(scores, top, axis: -1)
+            ids = takeAlong(colIDs, top, axis: -1)
+        }
 
-        // The tokens of the picked blocks; the others go to a dropped column.
-        var tok =
-            expandedDimensions(top.asType(.int32), axis: -1) * r
-            + MLXArray(Int32(0) ..< Int32(r))
-        tok = which(expandedDimensions(picked, axis: -1), tok, MLXArray(Int32(kvLen)))
-        tok = tok.reshaped(B, S, -1)
-        var keep = MLXArray.zeros([B, S, kvLen + 1], dtype: .bool)
-        keep = putAlong(keep, tok, values: MLXArray(true), axis: -1)[.ellipsis, ..<kvLen]
+        // The picked blocks, then each query's own partial block: its
+        // positions up to the query.
+        let blocks = concatenated([ids!, expandedDimensions(nComplete, axis: -1)], axis: -1)
+        let tok = (expandedDimensions(blocks, axis: -1) * r + MLXArray(Int32(0) ..< Int32(r)))
+            .reshaped(B, S, -1)
+        let picked = concatenated(
+            [best! .> MLXArray(-Float.infinity), MLXArray.ones([B, S, 1], dtype: .bool)], axis: -1)
+        let valid = logicalAnd(
+            repeated(picked, count: r, axis: -1),
+            tok .<= MLXArray(Int32(kvLen - S) ..< Int32(kvLen))[0..., .newAxis])
+        // The own block can run past the keys: those positions are masked.
+        return Qwen4ExpSelection(
+            tok: minimum(tok, MLXArray(Int32(kvLen - 1))), valid: stopGradient(valid), kvLen: kvLen)
+    }
 
-        // The reference also keeps each query's own partial block.
-        let ownStart = nComplete * r
-        let cols = MLXArray(Int32(0) ..< Int32(kvLen))
-        let qCols = MLXArray(Int32(kvLen - S) ..< Int32(kvLen))[0..., .newAxis]
-        let own = logicalAnd(cols .>= expandedDimensions(ownStart, axis: -1), cols .<= qCols)
-        return expandedDimensions(logicalOr(keep, own), axis: 1)
+    /// Prefill scores this many key blocks at a time (mlx-lm `_TOPK_KEY_BLOCK`).
+    static let topkKeyBlock = 4096
+
+    /// The keys of the first `nBlocks` complete blocks `[B, nBlocks, D]`: the
+    /// mean of each block's raw keys, normed and roped at the block's first
+    /// position. A cache keeps them, so each block is pooled once.
+    private func blockKeys(
+        _ rawK: MLXArray, nBlocks: Int, cache: (any Qwen4ExpSparseCache)?
+    ) -> MLXArray {
+        let B = rawK.dim(0)
+        let r = compressRatio
+        var kept = cache?.indexerBlockKeys()
+        if let k = kept, k.dim(0) != B || k.dim(1) > nBlocks { kept = nil }
+        let have = kept?.dim(1) ?? 0
+        guard have < nBlocks else { return kept! }
+        var pooled = rawK[0..., (have * r) ..< (nBlocks * r), 0...]
+            .reshaped(B, nBlocks - have, r, headDim)
+        pooled = pooled.asType(.float32).mean(axis: 2).asType(rawK.dtype)
+        // Block n starts at position n * r: blockRope's scale is r.
+        pooled = blockRope(kLayernorm(pooled), offset: have)
+        let all = kept.map { concatenated([$0, pooled], axis: 1) } ?? pooled
+        cache?.setIndexerBlockKeys(all)
+        return all
+    }
+}
+
+/// The key positions each query reads `[B, S, (k + 1) * r]` (the picked
+/// blocks, then its own partial block) and which of them it attends.
+struct Qwen4ExpSelection {
+    let tok: MLXArray
+    let valid: MLXArray
+    let kvLen: Int
+
+    /// The selection as a dense mask `[B, 1, S, kvLen]`.
+    var mask: MLXArray {
+        let (B, S) = (tok.dim(0), tok.dim(1))
+        // The other positions go to a dropped column.
+        let cols = which(valid, tok, MLXArray(Int32(kvLen)))
+        let keep = putAlong(
+            MLXArray.zeros([B, S, kvLen + 1], dtype: .bool), cols, values: MLXArray(true), axis: -1)
+        return expandedDimensions(keep[.ellipsis, ..<kvLen], axis: 1)
     }
 }
 
@@ -407,14 +465,33 @@ final class Qwen4ExpAttention: Module {
             (k, v) = cache.update(keys: k, values: v)
         }
 
-        // The sparse mask is causal and has no padding: it replaces `mask`.
-        var maskMode = mask
-        if let sparse = indexer.select(qk: indexQK, cache: cache) {
-            maskMode = .array(sparse)
+        guard let selection = indexer.select(qk: indexQK, cache: cache) else {
+            let out = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v, scale: scale, mask: mask)
+            return out.transposed(0, 2, 1, 3).reshaped(B, S, -1)
         }
-
-        let out = MLXFast.scaledDotProductAttention(
-            queries: q, keys: k, values: v, scale: scale, mask: maskMode)
+        // As mlx-lm: decode reads only the picked keys; one-sequence prefill
+        // runs the fused kernel over them; else the selection is a dense mask
+        // (it is causal and has no padding, so it replaces `mask`).
+        let out: MLXArray
+        if S == 1 {
+            let K = selection.tok.dim(-1)
+            let rows = broadcast(
+                selection.tok[0..., .newAxis, 0, 0..., .newAxis], to: [B, nKVHeads, K, headDim])
+            out = MLXFast.scaledDotProductAttention(
+                queries: q, keys: takeAlong(k, rows, axis: 2), values: takeAlong(v, rows, axis: 2),
+                scale: scale, mask: .array(selection.valid[0..., .newAxis]))
+        } else if B == 1,
+            let fused = Qwen4ExpSparseAttentionKernel.indexedAttention(
+                q: q.squeezed(axis: 0), k: k.squeezed(axis: 0), v: v.squeezed(axis: 0),
+                indices: which(selection.valid, selection.tok, MLXArray(Int32(-1))).squeezed(axis: 0),
+                scale: scale)
+        {
+            out = expandedDimensions(fused, axis: 0)
+        } else {
+            out = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v, scale: scale, mask: .array(selection.mask))
+        }
         return out.transposed(0, 2, 1, 3).reshaped(B, S, -1)
     }
 }

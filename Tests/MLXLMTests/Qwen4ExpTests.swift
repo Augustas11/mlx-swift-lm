@@ -439,7 +439,7 @@ final class Qwen4ExpTests: XCTestCase {
             MLXRandom.normal([1, 20, 32])
         }
         XCTAssertNil(indexer(x[0..., ..<8], cache: nil), "within the budget the causal mask is used")
-        let mask = try XCTUnwrap(indexer(x, cache: nil))
+        let mask = try XCTUnwrap(indexer(x, cache: nil)).mask
         XCTAssertEqual(mask.shape, [1, 1, 20, 20])
         let rows = mask.asArray(Bool.self)
         for q in 0 ..< 20 {
