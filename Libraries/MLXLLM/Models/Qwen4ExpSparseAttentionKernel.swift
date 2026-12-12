@@ -11,7 +11,15 @@
 import Foundation
 import MLX
 
+/// The fused sparse-attention kernel variant this process runs, for lab
+/// records (`tensor_ops` or `simdgroup_matrix`).
+public func qwen4ExpSparseKernelVariant() -> String {
+    Qwen4ExpSparseAttentionKernel.variantName
+}
+
 enum Qwen4ExpSparseAttentionKernel {
+    static var variantName: String { variant.name }
+
     private static let header = #"""
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -421,7 +429,14 @@ struct SmlaFrag {
 
     /// The variant this device runs: Metal 4 tensor ops on GPU generation 17
     /// (18 for p GPUs) and later with macOS 26.2+, else simdgroup_matrix.
+    /// `MLX_QWEN4_SPARSE_KERNEL=simdgroup_matrix` forces the portable variant
+    /// (the one M1-M4 GPUs run) so a newer Mac can check it; any other value
+    /// is ignored.
     private static let variant: Variant = {
+        let simdgroup = Variant(name: "simdgroup_matrix", header: simdgroupMatrix, qkUnroll: 2, pvUnroll: 1)
+        if ProcessInfo.processInfo.environment["MLX_QWEN4_SPARSE_KERNEL"] == simdgroup.name {
+            return simdgroup
+        }
         let arch = GPU.deviceInfo().architecture
         var generation = 0
         if let range = arch.range(of: #"applegpu_g(\d+)"#, options: .regularExpression) {
@@ -432,7 +447,7 @@ struct SmlaFrag {
         if generation >= minGeneration && (os.majorVersion, os.minorVersion) >= (26, 2) {
             return Variant(name: "tensor_ops", header: tensorOps, qkUnroll: 4, pvUnroll: 2)
         }
-        return Variant(name: "simdgroup_matrix", header: simdgroupMatrix, qkUnroll: 2, pvUnroll: 1)
+        return simdgroup
     }()
 
     private static let kernel: MLXFast.MLXFastKernel = {

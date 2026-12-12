@@ -59,6 +59,7 @@ final class Qwen4ExpFileEmbedding: Module, UnaryLayer {
     }
 
     let headOffsets: [Int]
+    let headSizes: [Int]
     let dimensions: Int
     let groupSize: Int
     let bits: Int
@@ -88,6 +89,13 @@ final class Qwen4ExpFileEmbedding: Module, UnaryLayer {
                     throw Qwen4ExpNGramTableError(
                         "\(span.name) is \(span.dtype) \(span.shape), expected \(rows) rows")
                 }
+                // A short file would otherwise load and fail on the first read.
+                let fileSize = (try? found.url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+                    .flatMap { $0 }.map(Int64.init) ?? -1
+                guard span.fileOffset >= 0, span.fileOffset + span.byteCount <= fileSize else {
+                    throw Qwen4ExpNGramTableError(
+                        "\(span.name) ends past the end of \(found.url.lastPathComponent)")
+                }
                 if files[found.url] == nil {
                     files[found.url] = try FileHandle(forReadingFrom: found.url)
                 }
@@ -113,6 +121,7 @@ final class Qwen4ExpFileEmbedding: Module, UnaryLayer {
                 "the table's width does not match \(dimensions) dimensions")
         }
         self.headOffsets = headOffsets
+        self.headSizes = headSizes
         self.dimensions = dimensions
         self.parts = parts
         super.init()
@@ -123,6 +132,7 @@ final class Qwen4ExpFileEmbedding: Module, UnaryLayer {
         // Locals: the reads below run on other threads, and a module is not Sendable.
         let parts = self.parts
         let headOffsets = self.headOffsets
+        let headSizes = self.headSizes
         let rows = indices.reshaped(-1).asType(.int64).asArray(Int64.self)
         let shape = indices.shape + [dimensions]
         guard !rows.isEmpty else { return MLXArray.zeros(shape, dtype: parts[1].dtype) }
@@ -138,6 +148,10 @@ final class Qwen4ExpFileEmbedding: Module, UnaryLayer {
             let part = parts[index]
             let head = position % headOffsets.count
             let row = rows[position] - Int64(headOffsets[head])
+            guard row >= 0, row < Int64(headSizes[head]) else {
+                lock.withLock { failure = "row \(row) is outside head \(head)" }
+                return
+            }
             let count = pread(
                 part.files[head].fileDescriptor, buffers[index] + position * part.rowBytes,
                 part.rowBytes, off_t(part.offsets[head] + row * Int64(part.rowBytes)))
